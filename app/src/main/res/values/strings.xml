@@ -10,6 +10,7 @@
     <string name="btn_copy_image">复制图文</string>
     <string name="btn_export_txt">导出 TXT（可选）</string>
     <string name="btn_preview">查看链接</string>
+    <string name="action_history">历史记录</string>
     <string name="action_toggle_ua">切换桌面/手机版</string>
     <string name="action_clear">清空结果</string>
     <string name="action_scan_now">立即扫描当前页</string>

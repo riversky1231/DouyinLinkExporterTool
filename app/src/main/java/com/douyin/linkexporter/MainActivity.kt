@@ -10,6 +10,8 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -22,18 +24,27 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import com.douyin.linkexporter.databinding.ActivityMainBinding
 import com.douyin.linkexporter.databinding.DialogPreviewBinding
+import com.douyin.linkexporter.databinding.ItemHistoryRecordBinding
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.tabs.TabLayout
 import kotlinx.coroutines.launch
 import org.json.JSONArray
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.LinkedHashMap
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
+    private lateinit var historyStore: HistoryStore
 
-    // Map of aweme_id -> WorkItem, preserving discovery order
+    // Map of aweme_id -> WorkItem for the current session only (excludes previously saved IDs)
     private val collectedItems = LinkedHashMap<String, WorkItem>()
+    // Snapshot of IDs saved in prior sessions so current session can still copy freely
+    private var previouslySeenIds: Set<String> = emptySet()
+    private val skippedHistoryIds = mutableSetOf<String>()
+    private var currentAuthorUrl: String = ""
     private var isCollecting = false
     private var useDesktopUa = true
 
@@ -46,6 +57,8 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        historyStore = HistoryStore(this)
+        previouslySeenIds = historyStore.getSeenIds()
 
         setupToolbar()
         setupWebView()
@@ -74,6 +87,11 @@ class MainActivity : AppCompatActivity() {
     private fun setupToolbar() {
         binding.toolbar.setOnMenuItemClickListener { item ->
             when (item.itemId) {
+                R.id.action_history -> {
+                    showHistoryDialog()
+                    true
+                }
+
                 R.id.action_preview -> {
                     showPreviewDialog()
                     true
@@ -245,6 +263,7 @@ class MainActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             val resolved = UrlParser.resolveHomepageUrl(extracted)
+            currentAuthorUrl = resolved
             binding.webView.loadUrl(resolved)
             updateStatus("正在打开：$resolved")
         }
@@ -255,21 +274,34 @@ class MainActivity : AppCompatActivity() {
         binding.btnToggleCollect.text = getString(R.string.btn_stop_collect)
         binding.webView.evaluateJavascript(CollectorScript.INJECT_HOOKS_JS, null)
         binding.webView.evaluateJavascript(CollectorScript.START_SCROLL_JS, null)
-        updateStatus("正在自动滚动抓取作品...")
+        updateStatus("正在自动滚动抓取当前作者新作品...")
     }
 
     private fun stopCollecting() {
         isCollecting = false
         binding.btnToggleCollect.text = getString(R.string.btn_start_collect)
         binding.webView.evaluateJavascript(CollectorScript.STOP_SCROLL_JS, null)
+        persistCurrentSession()
     }
 
     private fun clearResults() {
         stopCollecting()
         collectedItems.clear()
+        skippedHistoryIds.clear()
+        previouslySeenIds = historyStore.getSeenIds()
         binding.webView.evaluateJavascript(CollectorScript.RESET_JS, null)
         updateCounts()
-        updateStatus("已清空结果")
+        updateStatus("已清空当前结果（已加载 ${previouslySeenIds.size} 条历史去重记录）")
+    }
+
+    private fun persistCurrentSession() {
+        if (collectedItems.isNotEmpty()) {
+            historyStore.saveSessionItems(
+                authorKey = currentAuthorSecUid,
+                authorUrl = currentAuthorUrl.ifBlank { binding.webView.url.orEmpty() },
+                items = collectedItems.values
+            )
+        }
     }
 
     private fun getVideoLinks(): List<String> =
@@ -289,6 +321,9 @@ class MainActivity : AppCompatActivity() {
         val imageCount = collectedItems.values.count { it.type == WorkType.IMAGE }
         binding.tvVideoCount.text = "视频: $videoCount"
         binding.tvImageCount.text = "图文: $imageCount"
+        if (skippedHistoryIds.isNotEmpty()) {
+            binding.tvStatus.text = "已自动跳过 ${skippedHistoryIds.size} 条历史已抓链接"
+        }
     }
 
     private fun updateStatus(msg: String) {
@@ -393,6 +428,84 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun showHistoryDialog() {
+        val records = historyStore.getRecords()
+        if (records.isEmpty()) {
+            toast("暂无历史记录")
+            return
+        }
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = (16 * resources.displayMetrics.density).toInt()
+            setPadding(pad, pad / 2, pad, pad / 2)
+        }
+        val scrollView = ScrollView(this).apply { addView(container) }
+        val sdf = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle("历史记录（共 ${records.size} 位作者）")
+            .setView(scrollView)
+            .setPositiveButton("关闭", null)
+            .setNeutralButton("清空全部历史") { _, _ ->
+                MaterialAlertDialogBuilder(this)
+                    .setTitle("确认清空历史？")
+                    .setMessage("清空后历史记录和已抓去重记录都会被清除。")
+                    .setPositiveButton("清空") { _, _ ->
+                        historyStore.clearAll()
+                        previouslySeenIds = emptySet()
+                        skippedHistoryIds.clear()
+                        toast("已清空全部历史记录")
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+            .create()
+
+        records.forEach { record ->
+            val itemBinding = ItemHistoryRecordBinding.inflate(LayoutInflater.from(this), container, false)
+            itemBinding.tvHistoryTitle.text = record.label
+            val timeStr = if (record.updatedAt > 0) sdf.format(Date(record.updatedAt)) else ""
+            itemBinding.tvHistoryMeta.text =
+                "视频 ${record.videoLinks.size} 条 · 图文 ${record.imageLinks.size} 条 · $timeStr"
+
+            itemBinding.btnHistoryCopyVideo.setOnClickListener {
+                if (record.videoLinks.isEmpty()) {
+                    toast("该记录无视频链接")
+                    return@setOnClickListener
+                }
+                val text = TxtExporter.formatPureLinks(record.videoLinks)
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("历史视频链接", text))
+                toast("已复制 ${record.videoLinks.size} 条视频链接（空格分隔）")
+            }
+
+            itemBinding.btnHistoryCopyImage.setOnClickListener {
+                if (record.imageLinks.isEmpty()) {
+                    toast("该记录无图文链接")
+                    return@setOnClickListener
+                }
+                val text = TxtExporter.formatPureLinks(record.imageLinks)
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("历史图文链接", text))
+                toast("已复制 ${record.imageLinks.size} 条图文链接（空格分隔）")
+            }
+
+            itemBinding.btnHistoryDelete.setOnClickListener {
+                historyStore.deleteRecord(record.key)
+                container.removeView(itemBinding.root)
+                toast("已删除该条历史记录")
+                if (container.childCount == 0) {
+                    dialog.dismiss()
+                }
+            }
+
+            container.addView(itemBinding.root)
+        }
+
+        dialog.show()
+    }
+
     private fun toast(message: String) {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
@@ -408,10 +521,13 @@ class MainActivity : AppCompatActivity() {
         fun onAuthorChanged(secUid: String) {
             runOnUiThread {
                 if (secUid.isNotBlank() && secUid != currentAuthorSecUid) {
+                    persistCurrentSession()
                     currentAuthorSecUid = secUid
                     collectedItems.clear()
+                    skippedHistoryIds.clear()
+                    previouslySeenIds = historyStore.getSeenIds()
                     updateCounts()
-                    updateStatus("已切换到当前作者主页，旧结果已自动清空")
+                    updateStatus("已切换到当前作者主页，旧结果已保存并重置")
                 }
             }
         }
@@ -422,10 +538,20 @@ class MainActivity : AppCompatActivity() {
                 try {
                     val array = JSONArray(jsonArrayString)
                     var changed = false
+                    var skippedChanged = false
                     for (i in 0 until array.length()) {
                         val obj = array.optJSONObject(i) ?: continue
                         val id = obj.optString("id").trim()
                         if (id.isEmpty()) continue
+
+                        // Automatically skip works already captured in previous sessions
+                        if (previouslySeenIds.contains(id)) {
+                            if (skippedHistoryIds.add(id)) {
+                                skippedChanged = true
+                            }
+                            continue
+                        }
+
                         val typeStr = obj.optString("type").trim()
                         val type = if (typeStr == "image") WorkType.IMAGE else WorkType.VIDEO
                         val url = UrlParser.cleanShareUrl(obj.optString("url"), id, type)
@@ -437,6 +563,9 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     if (changed) {
+                        persistCurrentSession()
+                        updateCounts()
+                    } else if (skippedChanged) {
                         updateCounts()
                     }
                 } catch (_: Exception) {
@@ -456,9 +585,15 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 isCollecting = false
                 binding.btnToggleCollect.text = getString(R.string.btn_start_collect)
+                persistCurrentSession()
                 updateCounts()
-                updateStatus(reason)
-                toast(reason)
+                val fullReason = if (skippedHistoryIds.isNotEmpty()) {
+                    "$reason（跳过历史 ${skippedHistoryIds.size} 条）"
+                } else {
+                    reason
+                }
+                updateStatus(fullReason)
+                toast(fullReason)
             }
         }
     }
