@@ -24,14 +24,14 @@ object TxtExporter {
     private const val SUBFOLDER = "DouyinLinks"
 
     /**
-     * Builds the strictly pure TXT content: one link per line, nothing else.
+     * Builds the space-separated link string so links never merge together when copied on mobile.
      */
     fun formatPureLinks(links: List<String>): String {
         return links
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .distinct()
-            .joinToString(separator = "\n")
+            .joinToString(separator = " ")
     }
 
     /**

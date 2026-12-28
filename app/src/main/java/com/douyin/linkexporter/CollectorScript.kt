@@ -3,18 +3,18 @@ package com.douyin.linkexporter
 /**
  * JavaScript injected into the visible WebView.
  *
- * It does NOT bypass any CAPTCHA, login, or anti-bot gate: the user interacts with
- * the page directly. Once the author's homepage is loaded, this script passively
- * observes the page's own loaded JSON responses (fetch / XMLHttpRequest) and DOM
- * anchor links, classifies each work as video or image (图文), and reports them
- * back to Kotlin via window.DouyinBridge.
+ * Strictly collects ONLY the current author's own posted works:
+ * 1. Extracts target sec_uid from the current /user/{sec_uid} URL.
+ * 2. Passively observes ONLY /aweme/post responses matching the target sec_uid
+ *    (explicitly ignoring favorite/related/feed/recommend/collect/search endpoints)
+ *    and verifies item.author.sec_uid when present.
+ * 3. DOM fallback scans ONLY inside [data-e2e="user-post-list"] (never the whole page).
  */
 object CollectorScript {
 
     val INJECT_HOOKS_JS: String = """
         (function() {
             if (window.__dyExporterInjected) {
-                if (window.__dyExporterScanDom) window.__dyExporterScanDom();
                 return;
             }
             window.__dyExporterInjected = true;
@@ -24,6 +24,35 @@ object CollectorScript {
             window.__dyExporterScrollTimer = null;
             window.__dyExporterIdleRounds = 0;
             window.__dyExporterLastCount = 0;
+            window.__dyExporterTargetSecUid = '';
+            window.__dyExporterApiCaptured = false;
+
+            function getCurrentSecUid() {
+                try {
+                    var m = location.pathname.match(/\/user\/([A-Za-z0-9_-]+)/);
+                    return m ? m[1] : '';
+                } catch (e) {
+                    return '';
+                }
+            }
+
+            function ensureTargetAuthor() {
+                var cur = getCurrentSecUid();
+                if (cur && cur !== window.__dyExporterTargetSecUid) {
+                    window.__dyExporterTargetSecUid = cur;
+                    window.__dyExporterSeen = {};
+                    window.__dyExporterHasMore = true;
+                    window.__dyExporterIdleRounds = 0;
+                    window.__dyExporterLastCount = 0;
+                    window.__dyExporterApiCaptured = false;
+                    if (window.DouyinBridge && window.DouyinBridge.onAuthorChanged) {
+                        try {
+                            window.DouyinBridge.onAuthorChanged(cur);
+                        } catch (e) {}
+                    }
+                }
+                return cur;
+            }
 
             function reportItems(items) {
                 if (!items || items.length === 0) return;
@@ -79,20 +108,48 @@ object CollectorScript {
                     : 'https://www.douyin.com/video/' + id;
             }
 
+            function isAuthorPostEndpoint(url) {
+                if (!url || typeof url !== 'string') return false;
+                var lower = url.toLowerCase();
+                // Must be the author's posted works endpoint
+                if (lower.indexOf('/aweme/post') === -1) return false;
+                // Strictly reject noise endpoints
+                var blocked = [
+                    'favorite', 'related', 'feed', 'collect', 'history',
+                    'recommend', 'search', 'comment', 'hot', 'mix/', 'listcollection',
+                    'following', 'follower', 'notice'
+                ];
+                for (var i = 0; i < blocked.length; i++) {
+                    if (lower.indexOf(blocked[i]) !== -1) return false;
+                }
+                // If request specifies sec_user_id, ensure it matches current author page
+                var target = ensureTargetAuthor();
+                if (target) {
+                    var m = url.match(/[?&]sec_user_id=([^&]+)/);
+                    if (m && decodeURIComponent(m[1]) !== target) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
             function handleAwemeList(list) {
                 if (!Array.isArray(list) || list.length === 0) return;
+                var target = ensureTargetAuthor();
                 var found = [];
                 for (var i = 0; i < list.length; i++) {
                     var item = list[i];
                     if (!item) continue;
+                    // Double-check author sec_uid when present to eliminate any recommended noise
+                    if (target && item.author && item.author.sec_uid && item.author.sec_uid !== target) {
+                        continue;
+                    }
                     var id = String(item.aweme_id || item.awemeId || '').trim();
                     if (!/^\d{5,}$/.test(id)) continue;
                     var type = classifyItem(item);
-                    var key = id;
-                    // Allow upgrading from 'video' (fallback) to 'image' if API tells us it's an image post
-                    if (window.__dyExporterSeen[key] === type) continue;
-                    if (window.__dyExporterSeen[key] === 'image' && type === 'video') continue;
-                    window.__dyExporterSeen[key] = type;
+                    if (window.__dyExporterSeen[id] === type) continue;
+                    if (window.__dyExporterSeen[keyOr(id)] === 'image' && type === 'video') continue;
+                    window.__dyExporterSeen[id] = type;
                     found.push({
                         id: id,
                         type: type,
@@ -100,29 +157,35 @@ object CollectorScript {
                     });
                 }
                 if (found.length > 0) {
+                    window.__dyExporterApiCaptured = true;
                     reportItems(found);
                 }
             }
 
+            function keyOr(id) {
+                return id;
+            }
+
             function tryParseApiJson(url, text) {
+                if (!isAuthorPostEndpoint(url)) return;
                 if (!text || typeof text !== 'string') return;
-                if (url && url.indexOf('aweme/post') === -1 && url.indexOf('aweme/v1/web') === -1 && url.indexOf('aweme_list') === -1) {
-                    // Quick check in case endpoint name varies
-                    if (text.indexOf('"aweme_list"') === -1) return;
-                }
                 try {
                     var data = JSON.parse(text);
+                    var list = null;
+                    var hasMore = undefined;
                     if (data && Array.isArray(data.aweme_list)) {
-                        handleAwemeList(data.aweme_list);
-                        if (typeof data.has_more === 'number') {
-                            window.__dyExporterHasMore = data.has_more !== 0;
-                        } else if (typeof data.has_more === 'boolean') {
-                            window.__dyExporterHasMore = data.has_more;
-                        }
+                        list = data.aweme_list;
+                        hasMore = data.has_more;
                     } else if (data && data.data && Array.isArray(data.data.aweme_list)) {
-                        handleAwemeList(data.data.aweme_list);
-                        if (typeof data.data.has_more !== 'undefined') {
-                            window.__dyExporterHasMore = Boolean(data.data.has_more);
+                        list = data.data.aweme_list;
+                        hasMore = data.data.has_more;
+                    }
+                    if (list) {
+                        handleAwemeList(list);
+                        if (typeof hasMore === 'number') {
+                            window.__dyExporterHasMore = hasMore !== 0;
+                        } else if (typeof hasMore === 'boolean') {
+                            window.__dyExporterHasMore = hasMore;
                         }
                     }
                 } catch (e) {}
@@ -134,11 +197,13 @@ object CollectorScript {
                 window.fetch = function() {
                     var reqUrl = '';
                     try {
-                        reqUrl = typeof arguments[0] === 'string' ? arguments[0] : (arguments[0] && arguments[0].url) || '';
+                        reqUrl = typeof arguments[0] === 'string'
+                            ? arguments[0]
+                            : (arguments[0] && arguments[0].url) || '';
                     } catch (e) {}
                     return origFetch.apply(this, arguments).then(function(response) {
                         try {
-                            if (reqUrl.indexOf('aweme') !== -1) {
+                            if (isAuthorPostEndpoint(reqUrl)) {
                                 response.clone().text().then(function(txt) {
                                     tryParseApiJson(reqUrl, txt);
                                 }).catch(function() {});
@@ -159,7 +224,8 @@ object CollectorScript {
             XMLHttpRequest.prototype.send = function() {
                 this.addEventListener('load', function() {
                     try {
-                        if (this.__dyReqUrl && this.__dyReqUrl.indexOf('aweme') !== -1 && (this.responseType === '' || this.responseType === 'text')) {
+                        if (isAuthorPostEndpoint(this.__dyReqUrl) &&
+                            (this.responseType === '' || this.responseType === 'text')) {
                             tryParseApiJson(this.__dyReqUrl, this.responseText);
                         }
                     } catch (e) {}
@@ -167,9 +233,15 @@ object CollectorScript {
                 return origSend.apply(this, arguments);
             };
 
-            // Fallback: scan DOM links for /video/{id} and /note/{id}
+            // Strict DOM fallback: ONLY scan inside the author's own post list container
             window.__dyExporterScanDom = function() {
-                var anchors = document.querySelectorAll('a[href*="/video/"], a[href*="/note/"]');
+                ensureTargetAuthor();
+                var container = document.querySelector('[data-e2e="user-post-list"]');
+                if (!container) {
+                    // Do NOT fall back to scanning the whole document (avoids recommended/related noise)
+                    return;
+                }
+                var anchors = container.querySelectorAll('a[href*="/video/"], a[href*="/note/"]');
                 var found = [];
                 for (var i = 0; i < anchors.length; i++) {
                     var a = anchors[i];
@@ -179,7 +251,6 @@ object CollectorScript {
                     var pathType = m[1];
                     var id = m[2];
                     var type = pathType === 'note' ? 'image' : 'video';
-                    // Check if card shows a "图文" badge when URL is /video/
                     if (type === 'video') {
                         var text = (a.innerText || '');
                         if (text.indexOf('图文') !== -1) {
@@ -209,39 +280,10 @@ object CollectorScript {
                 if (found.length > 0) {
                     reportItems(found);
                 }
-
-                // Also try parsing SSR RENDER_DATA if present
-                try {
-                    var renderEl = document.getElementById('RENDER_DATA');
-                    if (renderEl && renderEl.textContent) {
-                        var decoded = decodeURIComponent(renderEl.textContent);
-                        if (decoded.indexOf('aweme_list') !== -1 || decoded.indexOf('awemeId') !== -1) {
-                            var obj = JSON.parse(decoded);
-                            scanObjectForAwemes(obj, 0);
-                        }
-                    }
-                } catch (e) {}
             };
 
-            function scanObjectForAwemes(obj, depth) {
-                if (!obj || typeof obj !== 'object' || depth > 8) return;
-                if (Array.isArray(obj)) {
-                    if (obj.length > 0 && obj[0] && (obj[0].aweme_id || obj[0].awemeId)) {
-                        handleAwemeList(obj);
-                    } else {
-                        for (var i = 0; i < obj.length; i++) {
-                            scanObjectForAwemes(obj[i], depth + 1);
-                        }
-                    }
-                    return;
-                }
-                var keys = Object.keys(obj);
-                for (var k = 0; k < keys.length; k++) {
-                    scanObjectForAwemes(obj[keys[k]], depth + 1);
-                }
-            }
-
             window.__dyExporterStartScroll = function() {
+                ensureTargetAuthor();
                 window.__dyExporterAutoScroll = true;
                 window.__dyExporterIdleRounds = 0;
                 window.__dyExporterLastCount = Object.keys(window.__dyExporterSeen).length;
@@ -249,12 +291,13 @@ object CollectorScript {
                     clearInterval(window.__dyExporterScrollTimer);
                 }
                 window.__dyExporterScanDom();
-                reportStatus('正在自动滚动抓取...');
+                reportStatus('正在自动滚动抓取当前作者作品...');
                 window.__dyExporterScrollTimer = setInterval(function() {
                     if (!window.__dyExporterAutoScroll) {
                         clearInterval(window.__dyExporterScrollTimer);
                         return;
                     }
+                    ensureTargetAuthor();
                     window.__dyExporterScanDom();
 
                     var currentCount = Object.keys(window.__dyExporterSeen).length;
@@ -264,7 +307,6 @@ object CollectorScript {
                     );
                     window.scrollTo(0, scrollHeight);
 
-                    // Also try scrolling any scrollable container used by Douyin web
                     var containers = document.querySelectorAll('[data-e2e="user-post-list"], #douyin-right-container, main');
                     for (var i = 0; i < containers.length; i++) {
                         try {
@@ -276,14 +318,14 @@ object CollectorScript {
                         window.__dyExporterIdleRounds++;
                         if (window.__dyExporterIdleRounds >= 3) {
                             window.__dyExporterStopScroll();
-                            reportDone('已加载全部作品（共 ' + currentCount + ' 条）');
+                            reportDone('已抓取当前作者全部作品（共 ' + currentCount + ' 条）');
                             return;
                         }
                     }
 
                     if (currentCount === window.__dyExporterLastCount) {
                         window.__dyExporterIdleRounds++;
-                        if (window.__dyExporterIdleRounds >= 8) {
+                        if (window.__dyExporterIdleRounds >= 7) {
                             window.__dyExporterStopScroll();
                             reportDone('连续未发现新作品，已自动停止（共 ' + currentCount + ' 条）');
                         }
@@ -309,12 +351,10 @@ object CollectorScript {
                 window.__dyExporterHasMore = true;
                 window.__dyExporterIdleRounds = 0;
                 window.__dyExporterLastCount = 0;
+                window.__dyExporterApiCaptured = false;
             };
 
-            // Initial passive DOM scan
-            setTimeout(function() {
-                window.__dyExporterScanDom();
-            }, 800);
+            ensureTargetAuthor();
         })();
     """.trimIndent()
 

@@ -188,26 +188,14 @@
             android:id="@+id/btnToggleCollect"
             android:layout_width="0dp"
             android:layout_height="44dp"
-            android:layout_weight="1.2"
+            android:layout_weight="1.15"
             android:insetTop="0dp"
             android:insetBottom="0dp"
             android:text="@string/btn_start_collect"
             android:textSize="13sp" />
 
         <com.google.android.material.button.MaterialButton
-            android:id="@+id/btnPreview"
-            style="@style/Widget.Material3.Button.OutlinedButton"
-            android:layout_width="0dp"
-            android:layout_height="44dp"
-            android:layout_marginStart="8dp"
-            android:layout_weight="0.9"
-            android:insetTop="0dp"
-            android:insetBottom="0dp"
-            android:text="@string/btn_preview"
-            android:textSize="13sp" />
-
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/btnExport"
+            android:id="@+id/btnCopyVideo"
             style="@style/Widget.Material3.Button.TonalButton"
             android:layout_width="0dp"
             android:layout_height="44dp"
@@ -215,7 +203,19 @@
             android:layout_weight="1"
             android:insetTop="0dp"
             android:insetBottom="0dp"
-            android:text="@string/btn_export_txt"
+            android:text="@string/btn_copy_video"
+            android:textSize="13sp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnCopyImage"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="0dp"
+            android:layout_height="44dp"
+            android:layout_marginStart="8dp"
+            android:layout_weight="1"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="@string/btn_copy_image"
             android:textSize="13sp" />
     </LinearLayout>
 

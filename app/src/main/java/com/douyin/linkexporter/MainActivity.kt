@@ -69,12 +69,24 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private var currentAuthorSecUid: String = ""
+
     private fun setupToolbar() {
         binding.toolbar.setOnMenuItemClickListener { item ->
             when (item.itemId) {
+                R.id.action_preview -> {
+                    showPreviewDialog()
+                    true
+                }
+
+                R.id.action_export_txt -> {
+                    exportToTxt()
+                    true
+                }
+
                 R.id.action_scan_now -> {
                     binding.webView.evaluateJavascript(CollectorScript.SCAN_DOM_JS, null)
-                    updateStatus("已扫描当前页面")
+                    updateStatus("已扫描当前作者作品列表")
                     true
                 }
 
@@ -185,12 +197,12 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        binding.btnPreview.setOnClickListener {
-            showPreviewDialog()
+        binding.btnCopyVideo.setOnClickListener {
+            copyLinks(WorkType.VIDEO)
         }
 
-        binding.btnExport.setOnClickListener {
-            exportToTxt()
+        binding.btnCopyImage.setOnClickListener {
+            copyLinks(WorkType.IMAGE)
         }
     }
 
@@ -207,6 +219,19 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
+    private fun copyLinks(type: WorkType) {
+        val list = if (type == WorkType.VIDEO) getVideoLinks() else getImageLinks()
+        val label = if (type == WorkType.VIDEO) "视频链接" else "图文链接"
+        if (list.isEmpty()) {
+            toast("暂无可复制的$label")
+            return
+        }
+        val text = TxtExporter.formatPureLinks(list)
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("抖音$label", text))
+        toast("已复制 ${list.size} 条$label（空格分隔）")
+    }
+
     private fun openAuthorPage() {
         val raw = binding.urlEditText.text?.toString().orEmpty()
         val extracted = UrlParser.extractFirstUrl(raw)
@@ -215,7 +240,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        stopCollecting()
+        clearResults()
         updateStatus("正在解析主页链接...")
 
         lifecycleScope.launch {
@@ -362,7 +387,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         MaterialAlertDialogBuilder(this)
-            .setTitle("已抓取链接（一行一个）")
+            .setTitle("已抓取链接（空格分隔）")
             .setView(dialogBinding.root)
             .setPositiveButton("关闭", null)
             .show()
@@ -379,6 +404,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     inner class DouyinJsBridge {
+        @JavascriptInterface
+        fun onAuthorChanged(secUid: String) {
+            runOnUiThread {
+                if (secUid.isNotBlank() && secUid != currentAuthorSecUid) {
+                    currentAuthorSecUid = secUid
+                    collectedItems.clear()
+                    updateCounts()
+                    updateStatus("已切换到当前作者主页，旧结果已自动清空")
+                }
+            }
+        }
+
         @JavascriptInterface
         fun onItemsFound(jsonArrayString: String) {
             runOnUiThread {
