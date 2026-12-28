@@ -170,6 +170,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                CookieManager.getInstance().flush()
                 view?.evaluateJavascript(CollectorScript.INJECT_HOOKS_JS, null)
                 if (!url.isNullOrBlank() && url != "about:blank") {
                     updateStatus("页面已加载，如需登录/验证请先操作，然后点“开始抓取”")
@@ -510,7 +511,13 @@ class MainActivity : AppCompatActivity() {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
 
+    override fun onPause() {
+        CookieManager.getInstance().flush()
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        CookieManager.getInstance().flush()
         stopCollecting()
         binding.webView.destroy()
         super.onDestroy()
