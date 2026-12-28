@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="brand_primary">#FE2C55</color>
+    <color name="brand_primary_dark">#D91B42</color>
+    <color name="brand_secondary">#25F4EE</color>
+    <color name="surface_bg">#F7F8FA</color>
+    <color name="surface_card">#FFFFFF</color>
+    <color name="text_primary">#161823</color>
+    <color name="text_secondary">#666973</color>
+    <color name="divider_color">#E5E7EB</color>
+    <color name="video_badge_bg">#FFF1F4</color>
+    <color name="video_badge_text">#D91B42</color>
+    <color name="image_badge_bg">#E6F7FF</color>
+    <color name="image_badge_text">#0B69A3</color>
+</resources>

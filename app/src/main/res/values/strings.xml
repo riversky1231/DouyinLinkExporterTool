@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">抖音链接导出</string>
+    <string name="url_hint">粘贴抖音作者主页链接或分享口令</string>
+    <string name="btn_open">打开主页</string>
+    <string name="btn_paste">粘贴</string>
+    <string name="btn_start_collect">开始抓取</string>
+    <string name="btn_stop_collect">停止抓取</string>
+    <string name="btn_export_txt">导出 TXT</string>
+    <string name="btn_preview">查看链接</string>
+    <string name="action_toggle_ua">切换桌面/手机版</string>
+    <string name="action_clear">清空结果</string>
+    <string name="action_scan_now">立即扫描当前页</string>
+    <string name="status_ready">请先粘贴作者主页链接并点击“打开主页”</string>
+</resources>
