@@ -6,8 +6,10 @@
     <string name="btn_paste">粘贴</string>
     <string name="btn_start_collect">开始抓取</string>
     <string name="btn_stop_collect">停止抓取</string>
-    <string name="btn_copy_video">复制视频</string>
-    <string name="btn_copy_image">复制图文</string>
+    <string name="btn_copy_all_video">全部视频</string>
+    <string name="btn_copy_all_image">全部图文</string>
+    <string name="btn_copy_new_video">新增视频</string>
+    <string name="btn_copy_new_image">新增图文</string>
     <string name="btn_export_txt">导出 TXT（可选）</string>
     <string name="btn_preview">查看链接</string>
     <string name="action_history">历史记录</string>

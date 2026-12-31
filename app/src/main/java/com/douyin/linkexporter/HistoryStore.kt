@@ -4,27 +4,44 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 
-data class HistoryRecord(
-    val key: String,
-    val label: String,
-    val authorUrl: String,
+data class ScrapeSnapshot(
+    val sessionId: String,
     val updatedAt: Long,
     val videoLinks: List<String>,
     val imageLinks: List<String>
 )
 
+data class HistoryRecord(
+    val key: String,
+    val label: String,
+    val authorUrl: String,
+    val latest: ScrapeSnapshot,
+    val previous: ScrapeSnapshot?
+) {
+    val updatedAt: Long get() = latest.updatedAt
+
+    fun newVideoLinks(): List<String> {
+        val prevSet = previous?.videoLinks?.toSet().orEmpty()
+        return latest.videoLinks.filterNot { it in prevSet }
+    }
+
+    fun newImageLinks(): List<String> {
+        val prevSet = previous?.imageLinks?.toSet().orEmpty()
+        return latest.imageLinks.filterNot { it in prevSet }
+    }
+}
+
 /**
- * Persists captured links locally in SharedPreferences so that:
- * 1. Future scrapes automatically skip already-captured work IDs.
- * 2. Users can view history records and re-copy video/image links anytime.
+ * Persists at most two rolling scrape snapshots per author in SharedPreferences:
+ * - latest ("本次")
+ * - previous ("上一次")
+ *
+ * When a new sessionId arrives for an author, the old `latest` automatically
+ * overwrites `previous`, and the new session becomes `latest`.
  */
 class HistoryStore(context: Context) {
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-
-    fun getSeenIds(): Set<String> {
-        return prefs.getStringSet(KEY_SEEN_IDS, emptySet())?.toSet() ?: emptySet()
-    }
 
     fun getRecords(): List<HistoryRecord> {
         val raw = prefs.getString(KEY_RECORDS, "[]") ?: "[]"
@@ -33,14 +50,34 @@ class HistoryStore(context: Context) {
             val array = JSONArray(raw)
             for (i in 0 until array.length()) {
                 val obj = array.optJSONObject(i) ?: continue
-                list.add(
-                    HistoryRecord(
-                        key = obj.optString("key"),
-                        label = obj.optString("label"),
-                        authorUrl = obj.optString("authorUrl"),
+                val key = obj.optString("key")
+                if (key.isBlank()) continue
+                val label = obj.optString("label")
+                val authorUrl = obj.optString("authorUrl")
+
+                val latestObj = obj.optJSONObject("latest")
+                val latest = if (latestObj != null) {
+                    parseSnapshot(latestObj)
+                } else {
+                    // Migrate legacy single-snapshot record
+                    ScrapeSnapshot(
+                        sessionId = "legacy_${obj.optLong("updatedAt", 0L)}",
                         updatedAt = obj.optLong("updatedAt", 0L),
                         videoLinks = jsonArrayToList(obj.optJSONArray("videoLinks")),
                         imageLinks = jsonArrayToList(obj.optJSONArray("imageLinks"))
+                    )
+                }
+
+                val previousObj = obj.optJSONObject("previous")
+                val previous = if (previousObj != null) parseSnapshot(previousObj) else null
+
+                list.add(
+                    HistoryRecord(
+                        key = key,
+                        label = label,
+                        authorUrl = authorUrl,
+                        latest = latest,
+                        previous = previous
                     )
                 )
             }
@@ -49,9 +86,29 @@ class HistoryStore(context: Context) {
         return list.sortedByDescending { it.updatedAt }
     }
 
+    fun getRecord(authorKey: String): HistoryRecord? {
+        if (authorKey.isBlank()) return null
+        return getRecords().firstOrNull { it.key == authorKey }
+    }
+
+    /**
+     * Returns the "上一次" snapshot to compare against for the given active sessionId.
+     * - If this sessionId has already rotated into `latest`, returns `record.previous`.
+     * - If this sessionId has not saved yet, returns `record.latest` (which will become `previous` upon save).
+     */
+    fun getPreviousForSession(authorKey: String, sessionId: String): ScrapeSnapshot? {
+        val record = getRecord(authorKey) ?: return null
+        return if (record.latest.sessionId == sessionId) {
+            record.previous
+        } else {
+            record.latest
+        }
+    }
+
     fun saveSessionItems(
         authorKey: String,
         authorUrl: String,
+        sessionId: String,
         items: Collection<WorkItem>
     ) {
         if (items.isEmpty()) return
@@ -63,26 +120,38 @@ class HistoryStore(context: Context) {
             authorUrl.take(36).ifBlank { "未命名作者" }
         }
 
-        // Update global seen IDs
-        val seen = getSeenIds().toMutableSet()
-        items.forEach { seen.add(it.id) }
+        val currentVideos = items
+            .filter { it.type == WorkType.VIDEO }
+            .map { it.shareUrl }
+            .distinct()
+        val currentImages = items
+            .filter { it.type == WorkType.IMAGE }
+            .map { it.shareUrl }
+            .distinct()
 
-        // Merge into existing author record
+        val newSnapshot = ScrapeSnapshot(
+            sessionId = sessionId,
+            updatedAt = System.currentTimeMillis(),
+            videoLinks = currentVideos,
+            imageLinks = currentImages
+        )
+
         val records = getRecords().toMutableList()
         val existingIdx = records.indexOfFirst { it.key == key }
-        val existingVideos = if (existingIdx >= 0) records[existingIdx].videoLinks else emptyList()
-        val existingImages = if (existingIdx >= 0) records[existingIdx].imageLinks else emptyList()
+        val existing = if (existingIdx >= 0) records[existingIdx] else null
 
-        val mergedVideos = (existingVideos + items.filter { it.type == WorkType.VIDEO }.map { it.shareUrl }).distinct()
-        val mergedImages = (existingImages + items.filter { it.type == WorkType.IMAGE }.map { it.shareUrl }).distinct()
+        val previousSnapshot = when {
+            existing == null -> null
+            existing.latest.sessionId == sessionId -> existing.previous
+            else -> existing.latest
+        }
 
         val updated = HistoryRecord(
             key = key,
             label = label,
-            authorUrl = authorUrl,
-            updatedAt = System.currentTimeMillis(),
-            videoLinks = mergedVideos,
-            imageLinks = mergedImages
+            authorUrl = authorUrl.ifBlank { existing?.authorUrl.orEmpty() },
+            latest = newSnapshot,
+            previous = previousSnapshot
         )
 
         if (existingIdx >= 0) {
@@ -91,35 +160,53 @@ class HistoryStore(context: Context) {
             records.add(0, updated)
         }
 
-        persist(seen, records)
+        persist(records)
     }
 
     fun deleteRecord(key: String) {
         val records = getRecords().filterNot { it.key == key }
-        persist(getSeenIds(), records)
+        persist(records)
     }
 
     fun clearAll() {
         prefs.edit().remove(KEY_SEEN_IDS).remove(KEY_RECORDS).apply()
     }
 
-    private fun persist(seenIds: Set<String>, records: List<HistoryRecord>) {
+    private fun persist(records: List<HistoryRecord>) {
         val array = JSONArray()
         records.forEach { r ->
             val obj = JSONObject().apply {
                 put("key", r.key)
                 put("label", r.label)
                 put("authorUrl", r.authorUrl)
-                put("updatedAt", r.updatedAt)
-                put("videoLinks", JSONArray(r.videoLinks))
-                put("imageLinks", JSONArray(r.imageLinks))
+                put("latest", snapshotToJson(r.latest))
+                if (r.previous != null) {
+                    put("previous", snapshotToJson(r.previous))
+                }
             }
             array.put(obj)
         }
         prefs.edit()
-            .putStringSet(KEY_SEEN_IDS, seenIds)
             .putString(KEY_RECORDS, array.toString())
             .apply()
+    }
+
+    private fun snapshotToJson(snapshot: ScrapeSnapshot): JSONObject {
+        return JSONObject().apply {
+            put("sessionId", snapshot.sessionId)
+            put("updatedAt", snapshot.updatedAt)
+            put("videoLinks", JSONArray(snapshot.videoLinks))
+            put("imageLinks", JSONArray(snapshot.imageLinks))
+        }
+    }
+
+    private fun parseSnapshot(obj: JSONObject): ScrapeSnapshot {
+        return ScrapeSnapshot(
+            sessionId = obj.optString("sessionId"),
+            updatedAt = obj.optLong("updatedAt", 0L),
+            videoLinks = jsonArrayToList(obj.optJSONArray("videoLinks")),
+            imageLinks = jsonArrayToList(obj.optJSONArray("imageLinks"))
+        )
     }
 
     private fun jsonArrayToList(arr: JSONArray?): List<String> {

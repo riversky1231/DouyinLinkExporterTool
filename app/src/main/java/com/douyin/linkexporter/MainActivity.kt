@@ -10,14 +10,14 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.inputmethod.EditorInfo
-import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
@@ -33,18 +33,18 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.LinkedHashMap
 import java.util.Locale
+import java.util.UUID
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var historyStore: HistoryStore
 
-    // Map of aweme_id -> WorkItem for the current session only (excludes previously saved IDs)
+    // Map of aweme_id -> WorkItem for the current session (full capture of current author)
     private val collectedItems = LinkedHashMap<String, WorkItem>()
-    // Snapshot of IDs saved in prior sessions so current session can still copy freely
-    private var previouslySeenIds: Set<String> = emptySet()
-    private val skippedHistoryIds = mutableSetOf<String>()
+    private var currentSessionId: String = newSessionId()
     private var currentAuthorUrl: String = ""
+    private var currentAuthorSecUid: String = ""
     private var isCollecting = false
     private var useDesktopUa = true
 
@@ -58,12 +58,12 @@ class MainActivity : AppCompatActivity() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
         historyStore = HistoryStore(this)
-        previouslySeenIds = historyStore.getSeenIds()
 
         setupToolbar()
         setupWebView()
         setupListeners()
         setupBackNavigation()
+        updateCounts()
         handleIncomingShareIntent(intent)
     }
 
@@ -82,7 +82,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private var currentAuthorSecUid: String = ""
+    private fun newSessionId(): String = UUID.randomUUID().toString()
+
+    private fun currentAuthorKey(): String =
+        currentAuthorSecUid.ifBlank { currentAuthorUrl.ifBlank { binding.webView.url.orEmpty() } }
+
+    private fun getPreviousSnapshot(): ScrapeSnapshot? =
+        historyStore.getPreviousForSession(currentAuthorKey(), currentSessionId)
 
     private fun setupToolbar() {
         binding.toolbar.setOnMenuItemClickListener { item ->
@@ -216,12 +222,20 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        binding.btnCopyVideo.setOnClickListener {
-            copyLinks(WorkType.VIDEO)
+        binding.btnCopyAllVideo.setOnClickListener {
+            copyAllLinks(WorkType.VIDEO)
         }
 
-        binding.btnCopyImage.setOnClickListener {
-            copyLinks(WorkType.IMAGE)
+        binding.btnCopyAllImage.setOnClickListener {
+            copyAllLinks(WorkType.IMAGE)
+        }
+
+        binding.btnCopyNewVideo.setOnClickListener {
+            copyNewLinks(WorkType.VIDEO)
+        }
+
+        binding.btnCopyNewImage.setOnClickListener {
+            copyNewLinks(WorkType.IMAGE)
         }
     }
 
@@ -238,17 +252,44 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    private fun copyLinks(type: WorkType) {
+    private fun copyToClipboard(label: String, links: List<String>) {
+        val text = TxtExporter.formatPureLinks(links)
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+    }
+
+    private fun copyAllLinks(type: WorkType) {
         val list = if (type == WorkType.VIDEO) getVideoLinks() else getImageLinks()
         val label = if (type == WorkType.VIDEO) "视频链接" else "图文链接"
         if (list.isEmpty()) {
             toast("暂无可复制的$label")
             return
         }
-        val text = TxtExporter.formatPureLinks(list)
-        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboard.setPrimaryClip(ClipData.newPlainText("抖音$label", text))
-        toast("已复制 ${list.size} 条$label（空格分隔）")
+        copyToClipboard("抖音本次全部$label", list)
+        toast("已复制本次全部 ${list.size} 条$label（空格分隔）")
+    }
+
+    private fun copyNewLinks(type: WorkType) {
+        val prev = getPreviousSnapshot()
+        val allList = if (type == WorkType.VIDEO) getVideoLinks() else getImageLinks()
+        val newList = if (type == WorkType.VIDEO) getNewVideoLinks() else getNewImageLinks()
+        val label = if (type == WorkType.VIDEO) "视频链接" else "图文链接"
+
+        if (newList.isEmpty()) {
+            if (prev != null && allList.isNotEmpty()) {
+                toast("本次相较于上一次没有新增$label")
+            } else {
+                toast("暂无可复制的新增$label")
+            }
+            return
+        }
+
+        copyToClipboard("抖音新增$label", newList)
+        if (prev == null) {
+            toast("暂无上次记录，已复制本次全部 ${newList.size} 条$label（空格分隔）")
+        } else {
+            toast("已复制较上次新增的 ${newList.size} 条$label（空格分隔）")
+        }
     }
 
     private fun openAuthorPage() {
@@ -275,7 +316,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnToggleCollect.text = getString(R.string.btn_stop_collect)
         binding.webView.evaluateJavascript(CollectorScript.INJECT_HOOKS_JS, null)
         binding.webView.evaluateJavascript(CollectorScript.START_SCROLL_JS, null)
-        updateStatus("正在自动滚动抓取当前作者新作品...")
+        updateStatus("正在自动滚动抓取当前作者全部作品...")
     }
 
     private fun stopCollecting() {
@@ -288,11 +329,15 @@ class MainActivity : AppCompatActivity() {
     private fun clearResults() {
         stopCollecting()
         collectedItems.clear()
-        skippedHistoryIds.clear()
-        previouslySeenIds = historyStore.getSeenIds()
+        currentSessionId = newSessionId()
         binding.webView.evaluateJavascript(CollectorScript.RESET_JS, null)
         updateCounts()
-        updateStatus("已清空当前结果（已加载 ${previouslySeenIds.size} 条历史去重记录）")
+        val prev = getPreviousSnapshot()
+        if (prev != null) {
+            updateStatus("已重置本次结果（将与上次记录对比新增）")
+        } else {
+            updateStatus("已清空当前结果")
+        }
     }
 
     private fun persistCurrentSession() {
@@ -300,6 +345,7 @@ class MainActivity : AppCompatActivity() {
             historyStore.saveSessionItems(
                 authorKey = currentAuthorSecUid,
                 authorUrl = currentAuthorUrl.ifBlank { binding.webView.url.orEmpty() },
+                sessionId = currentSessionId,
                 items = collectedItems.values
             )
         }
@@ -317,13 +363,33 @@ class MainActivity : AppCompatActivity() {
             .map { it.shareUrl }
             .distinct()
 
+    private fun getNewVideoLinks(): List<String> {
+        val prevSet = getPreviousSnapshot()?.videoLinks?.toSet().orEmpty()
+        return getVideoLinks().filterNot { it in prevSet }
+    }
+
+    private fun getNewImageLinks(): List<String> {
+        val prevSet = getPreviousSnapshot()?.imageLinks?.toSet().orEmpty()
+        return getImageLinks().filterNot { it in prevSet }
+    }
+
     private fun updateCounts() {
-        val videoCount = collectedItems.values.count { it.type == WorkType.VIDEO }
-        val imageCount = collectedItems.values.count { it.type == WorkType.IMAGE }
-        binding.tvVideoCount.text = "视频: $videoCount"
-        binding.tvImageCount.text = "图文: $imageCount"
-        if (skippedHistoryIds.isNotEmpty()) {
-            binding.tvStatus.text = "已自动跳过 ${skippedHistoryIds.size} 条历史已抓链接"
+        val videoLinks = getVideoLinks()
+        val imageLinks = getImageLinks()
+        val prev = getPreviousSnapshot()
+        val newVideoCount = getNewVideoLinks().size
+        val newImageCount = getNewImageLinks().size
+
+        if (prev != null) {
+            binding.tvVideoCount.text = "视频: ${videoLinks.size} (+$newVideoCount)"
+            binding.tvImageCount.text = "图文: ${imageLinks.size} (+$newImageCount)"
+            binding.btnCopyNewVideo.text = "新增视频 (+$newVideoCount)"
+            binding.btnCopyNewImage.text = "新增图文 (+$newImageCount)"
+        } else {
+            binding.tvVideoCount.text = "视频: ${videoLinks.size}"
+            binding.tvImageCount.text = "图文: ${imageLinks.size}"
+            binding.btnCopyNewVideo.text = "新增视频 (${newVideoCount})"
+            binding.btnCopyNewImage.text = "新增图文 (${newImageCount})"
         }
     }
 
@@ -369,18 +435,29 @@ class MainActivity : AppCompatActivity() {
     private fun showPreviewDialog() {
         val videoLinks = getVideoLinks()
         val imageLinks = getImageLinks()
+        val newVideoLinks = getNewVideoLinks()
+        val newImageLinks = getNewImageLinks()
 
         if (videoLinks.isEmpty() && imageLinks.isEmpty()) {
             toast("暂无已抓取的链接")
             return
         }
 
+        val tabs = listOf(
+            Triple("全部视频 (${videoLinks.size})", "视频作品.txt", videoLinks),
+            Triple("全部图文 (${imageLinks.size})", "图文作品.txt", imageLinks),
+            Triple("新增视频 (${newVideoLinks.size})", "新增视频作品.txt", newVideoLinks),
+            Triple("新增图文 (${newImageLinks.size})", "新增图文作品.txt", newImageLinks)
+        )
+
         val dialogBinding = DialogPreviewBinding.inflate(LayoutInflater.from(this))
-        dialogBinding.tabLayout.addTab(dialogBinding.tabLayout.newTab().setText("视频 (${videoLinks.size})"))
-        dialogBinding.tabLayout.addTab(dialogBinding.tabLayout.newTab().setText("图文 (${imageLinks.size})"))
+        dialogBinding.tabLayout.tabMode = TabLayout.MODE_SCROLLABLE
+        tabs.forEach { (title, _, _) ->
+            dialogBinding.tabLayout.addTab(dialogBinding.tabLayout.newTab().setText(title))
+        }
 
         fun renderTab(position: Int) {
-            val list = if (position == 0) videoLinks else imageLinks
+            val list = tabs.getOrNull(position)?.third.orEmpty()
             dialogBinding.tvLinksPreview.text =
                 if (list.isEmpty()) "（该分类暂无链接）" else TxtExporter.formatPureLinks(list)
         }
@@ -393,26 +470,23 @@ class MainActivity : AppCompatActivity() {
         })
 
         dialogBinding.btnCopyTab.setOnClickListener {
-            val isVideo = dialogBinding.tabLayout.selectedTabPosition == 0
-            val list = if (isVideo) videoLinks else imageLinks
+            val pos = dialogBinding.tabLayout.selectedTabPosition
+            val (title, _, list) = tabs.getOrNull(pos) ?: return@setOnClickListener
             if (list.isEmpty()) {
                 toast("该分类暂无链接")
                 return@setOnClickListener
             }
-            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val label = if (isVideo) "抖音视频链接" else "抖音图文链接"
-            clipboard.setPrimaryClip(ClipData.newPlainText(label, TxtExporter.formatPureLinks(list)))
-            toast("已复制 ${list.size} 条$label")
+            copyToClipboard(title, list)
+            toast("已复制 ${list.size} 条链接（空格分隔）")
         }
 
         dialogBinding.btnShareTab.setOnClickListener {
-            val isVideo = dialogBinding.tabLayout.selectedTabPosition == 0
-            val list = if (isVideo) videoLinks else imageLinks
+            val pos = dialogBinding.tabLayout.selectedTabPosition
+            val (_, fileName, list) = tabs.getOrNull(pos) ?: return@setOnClickListener
             if (list.isEmpty()) {
                 toast("该分类暂无链接")
                 return@setOnClickListener
             }
-            val fileName = if (isVideo) "视频作品.txt" else "图文作品.txt"
             val uri = TxtExporter.createShareFile(this, fileName, list)
             val shareIntent = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
@@ -445,17 +519,16 @@ class MainActivity : AppCompatActivity() {
         val sdf = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
 
         val dialog = MaterialAlertDialogBuilder(this)
-            .setTitle("历史记录（共 ${records.size} 位作者）")
+            .setTitle("历史记录（共 ${records.size} 位作者，保留最近2次）")
             .setView(scrollView)
             .setPositiveButton("关闭", null)
             .setNeutralButton("清空全部历史") { _, _ ->
                 MaterialAlertDialogBuilder(this)
                     .setTitle("确认清空历史？")
-                    .setMessage("清空后历史记录和已抓去重记录都会被清除。")
+                    .setMessage("清空后所有作者的本次与上一次历史记录都会被清除。")
                     .setPositiveButton("清空") { _, _ ->
                         historyStore.clearAll()
-                        previouslySeenIds = emptySet()
-                        skippedHistoryIds.clear()
+                        updateCounts()
                         toast("已清空全部历史记录")
                     }
                     .setNegativeButton("取消", null)
@@ -466,35 +539,78 @@ class MainActivity : AppCompatActivity() {
         records.forEach { record ->
             val itemBinding = ItemHistoryRecordBinding.inflate(LayoutInflater.from(this), container, false)
             itemBinding.tvHistoryTitle.text = record.label
-            val timeStr = if (record.updatedAt > 0) sdf.format(Date(record.updatedAt)) else ""
-            itemBinding.tvHistoryMeta.text =
-                "视频 ${record.videoLinks.size} 条 · 图文 ${record.imageLinks.size} 条 · $timeStr"
 
-            itemBinding.btnHistoryCopyVideo.setOnClickListener {
-                if (record.videoLinks.isEmpty()) {
-                    toast("该记录无视频链接")
-                    return@setOnClickListener
-                }
-                val text = TxtExporter.formatPureLinks(record.videoLinks)
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("历史视频链接", text))
-                toast("已复制 ${record.videoLinks.size} 条视频链接（空格分隔）")
+            val latestTime = if (record.latest.updatedAt > 0) sdf.format(Date(record.latest.updatedAt)) else ""
+            val latestLine = "本次：视频 ${record.latest.videoLinks.size} · 图文 ${record.latest.imageLinks.size}（$latestTime）"
+            val prevLine = if (record.previous != null) {
+                val prevTime = if (record.previous.updatedAt > 0) sdf.format(Date(record.previous.updatedAt)) else ""
+                "上次：视频 ${record.previous.videoLinks.size} · 图文 ${record.previous.imageLinks.size}（$prevTime）"
+            } else {
+                "上次：暂无记录（首次抓取）"
+            }
+            itemBinding.tvHistoryMeta.text = "$latestLine\n$prevLine"
+
+            val newVideos = record.newVideoLinks()
+            val newImages = record.newImageLinks()
+            itemBinding.tvHistoryDiffMeta.text = if (record.previous != null) {
+                "较上次新增：视频 +${newVideos.size} · 图文 +${newImages.size}"
+            } else {
+                "首次抓取（下次再抓将自动对比新增）"
             }
 
-            itemBinding.btnHistoryCopyImage.setOnClickListener {
-                if (record.imageLinks.isEmpty()) {
-                    toast("该记录无图文链接")
+            itemBinding.btnHistoryCopyNewVideo.text =
+                if (record.previous != null) "新增视频 (+${newVideos.size})" else "新增视频 (${newVideos.size})"
+            itemBinding.btnHistoryCopyNewImage.text =
+                if (record.previous != null) "新增图文 (+${newImages.size})" else "新增图文 (${newImages.size})"
+
+            itemBinding.btnHistoryCopyAllVideo.setOnClickListener {
+                if (record.latest.videoLinks.isEmpty()) {
+                    toast("该记录本次无视频链接")
                     return@setOnClickListener
                 }
-                val text = TxtExporter.formatPureLinks(record.imageLinks)
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("历史图文链接", text))
-                toast("已复制 ${record.imageLinks.size} 条图文链接（空格分隔）")
+                copyToClipboard("历史本次全部视频链接", record.latest.videoLinks)
+                toast("已复制本次全部 ${record.latest.videoLinks.size} 条视频链接（空格分隔）")
+            }
+
+            itemBinding.btnHistoryCopyAllImage.setOnClickListener {
+                if (record.latest.imageLinks.isEmpty()) {
+                    toast("该记录本次无图文链接")
+                    return@setOnClickListener
+                }
+                copyToClipboard("历史本次全部图文链接", record.latest.imageLinks)
+                toast("已复制本次全部 ${record.latest.imageLinks.size} 条图文链接（空格分隔）")
+            }
+
+            itemBinding.btnHistoryCopyNewVideo.setOnClickListener {
+                if (newVideos.isEmpty()) {
+                    toast("本次相较于上一次没有新增视频链接")
+                    return@setOnClickListener
+                }
+                copyToClipboard("历史新增视频链接", newVideos)
+                if (record.previous == null) {
+                    toast("暂无上次记录，已复制本次全部 ${newVideos.size} 条视频链接")
+                } else {
+                    toast("已复制较上次新增的 ${newVideos.size} 条视频链接（空格分隔）")
+                }
+            }
+
+            itemBinding.btnHistoryCopyNewImage.setOnClickListener {
+                if (newImages.isEmpty()) {
+                    toast("本次相较于上一次没有新增图文链接")
+                    return@setOnClickListener
+                }
+                copyToClipboard("历史新增图文链接", newImages)
+                if (record.previous == null) {
+                    toast("暂无上次记录，已复制本次全部 ${newImages.size} 条图文链接")
+                } else {
+                    toast("已复制较上次新增的 ${newImages.size} 条图文链接（空格分隔）")
+                }
             }
 
             itemBinding.btnHistoryDelete.setOnClickListener {
                 historyStore.deleteRecord(record.key)
                 container.removeView(itemBinding.root)
+                updateCounts()
                 toast("已删除该条历史记录")
                 if (container.childCount == 0) {
                     dialog.dismiss()
@@ -531,10 +647,14 @@ class MainActivity : AppCompatActivity() {
                     persistCurrentSession()
                     currentAuthorSecUid = secUid
                     collectedItems.clear()
-                    skippedHistoryIds.clear()
-                    previouslySeenIds = historyStore.getSeenIds()
+                    currentSessionId = newSessionId()
                     updateCounts()
-                    updateStatus("已切换到当前作者主页，旧结果已保存并重置")
+                    val prev = getPreviousSnapshot()
+                    if (prev != null) {
+                        updateStatus("已检测到上次抓取记录，本次抓取将自动对比新增")
+                    } else {
+                        updateStatus("已切换到当前作者主页，旧结果已保存并重置")
+                    }
                 }
             }
         }
@@ -545,19 +665,10 @@ class MainActivity : AppCompatActivity() {
                 try {
                     val array = JSONArray(jsonArrayString)
                     var changed = false
-                    var skippedChanged = false
                     for (i in 0 until array.length()) {
                         val obj = array.optJSONObject(i) ?: continue
                         val id = obj.optString("id").trim()
                         if (id.isEmpty()) continue
-
-                        // Automatically skip works already captured in previous sessions
-                        if (previouslySeenIds.contains(id)) {
-                            if (skippedHistoryIds.add(id)) {
-                                skippedChanged = true
-                            }
-                            continue
-                        }
 
                         val typeStr = obj.optString("type").trim()
                         val type = if (typeStr == "image") WorkType.IMAGE else WorkType.VIDEO
@@ -571,8 +682,6 @@ class MainActivity : AppCompatActivity() {
                     }
                     if (changed) {
                         persistCurrentSession()
-                        updateCounts()
-                    } else if (skippedChanged) {
                         updateCounts()
                     }
                 } catch (_: Exception) {
@@ -594,8 +703,11 @@ class MainActivity : AppCompatActivity() {
                 binding.btnToggleCollect.text = getString(R.string.btn_start_collect)
                 persistCurrentSession()
                 updateCounts()
-                val fullReason = if (skippedHistoryIds.isNotEmpty()) {
-                    "$reason（跳过历史 ${skippedHistoryIds.size} 条）"
+                val prev = getPreviousSnapshot()
+                val fullReason = if (prev != null) {
+                    val nv = getNewVideoLinks().size
+                    val ni = getNewImageLinks().size
+                    "$reason（较上次新增 视频+$nv / 图文+$ni）"
                 } else {
                     reason
                 }
