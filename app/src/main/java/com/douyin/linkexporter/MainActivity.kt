@@ -23,6 +23,7 @@ import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import com.douyin.linkexporter.databinding.ActivityMainBinding
+import com.douyin.linkexporter.databinding.DialogEditAuthorBinding
 import com.douyin.linkexporter.databinding.DialogPreviewBinding
 import com.douyin.linkexporter.databinding.ItemHistoryRecordBinding
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
@@ -45,6 +46,9 @@ class MainActivity : AppCompatActivity() {
     private var currentSessionId: String = newSessionId()
     private var currentAuthorUrl: String = ""
     private var currentAuthorSecUid: String = ""
+    private var currentAuthorName: String = ""
+    private var currentDouyinId: String = ""
+    private var currentAuthorManuallyEdited: Boolean = false
     private var isCollecting = false
     private var useDesktopUa = true
 
@@ -63,6 +67,7 @@ class MainActivity : AppCompatActivity() {
         setupWebView()
         setupListeners()
         setupBackNavigation()
+        updateAuthorInfoDisplay()
         updateCounts()
         handleIncomingShareIntent(intent)
     }
@@ -178,6 +183,10 @@ class MainActivity : AppCompatActivity() {
                 super.onPageFinished(view, url)
                 CookieManager.getInstance().flush()
                 view?.evaluateJavascript(CollectorScript.INJECT_HOOKS_JS, null)
+                view?.evaluateJavascript(CollectorScript.SCAN_PROFILE_JS, null)
+                view?.postDelayed({
+                    view.evaluateJavascript(CollectorScript.SCAN_PROFILE_JS, null)
+                }, 1500)
                 if (!url.isNullOrBlank() && url != "about:blank") {
                     updateStatus("页面已加载，如需登录/验证请先操作，然后点“开始抓取”")
                 }
@@ -236,6 +245,24 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnCopyNewImage.setOnClickListener {
             copyNewLinks(WorkType.IMAGE)
+        }
+
+        binding.btnEditAuthor.setOnClickListener {
+            val key = currentAuthorKey()
+            showEditAuthorDialog(
+                title = "编辑当前作者信息",
+                initialName = currentAuthorName,
+                initialDouyinId = currentDouyinId
+            ) { newName, newDouyinId ->
+                currentAuthorName = newName
+                currentDouyinId = newDouyinId
+                currentAuthorManuallyEdited = true
+                if (key.isNotBlank()) {
+                    historyStore.updateAuthorMeta(key, newName, newDouyinId)
+                }
+                updateAuthorInfoDisplay()
+                toast("已更新作者信息")
+            }
         }
     }
 
@@ -301,6 +328,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         clearResults()
+        currentAuthorName = UrlParser.extractAuthorNameHint(raw)
+        currentDouyinId = UrlParser.extractDouyinIdHint(raw)
+        currentAuthorManuallyEdited = false
+        updateAuthorInfoDisplay()
         updateStatus("正在解析主页链接...")
 
         lifecycleScope.launch {
@@ -345,10 +376,46 @@ class MainActivity : AppCompatActivity() {
             historyStore.saveSessionItems(
                 authorKey = currentAuthorSecUid,
                 authorUrl = currentAuthorUrl.ifBlank { binding.webView.url.orEmpty() },
+                authorName = currentAuthorName,
+                douyinId = currentDouyinId,
                 sessionId = currentSessionId,
                 items = collectedItems.values
             )
+            if (currentAuthorManuallyEdited) {
+                val key = currentAuthorKey()
+                if (key.isNotBlank()) {
+                    historyStore.updateAuthorMeta(key, currentAuthorName, currentDouyinId)
+                }
+            }
         }
+    }
+
+    private fun updateAuthorInfoDisplay() {
+        val namePart = currentAuthorName.ifBlank { "未识别" }
+        val idPart = if (currentDouyinId.isNotBlank()) " · 抖音号：$currentDouyinId" else " · 抖音号未填"
+        binding.tvAuthorInfo.text = "作者：$namePart$idPart"
+    }
+
+    private fun showEditAuthorDialog(
+        title: String,
+        initialName: String,
+        initialDouyinId: String,
+        onSave: (String, String) -> Unit
+    ) {
+        val dialogBinding = DialogEditAuthorBinding.inflate(LayoutInflater.from(this))
+        dialogBinding.etAuthorName.setText(initialName)
+        dialogBinding.etDouyinId.setText(initialDouyinId)
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle(title)
+            .setView(dialogBinding.root)
+            .setPositiveButton("保存") { _, _ ->
+                val newName = dialogBinding.etAuthorName.text?.toString().orEmpty().trim()
+                val newDouyinId = dialogBinding.etDouyinId.text?.toString().orEmpty().trim()
+                onSave(newName, newDouyinId)
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     private fun getVideoLinks(): List<String> =
@@ -538,7 +605,39 @@ class MainActivity : AppCompatActivity() {
 
         records.forEach { record ->
             val itemBinding = ItemHistoryRecordBinding.inflate(LayoutInflater.from(this), container, false)
-            itemBinding.tvHistoryTitle.text = record.label
+            var currentRec = record
+            fun bindMeta() {
+                itemBinding.tvHistoryTitle.text = currentRec.label
+                itemBinding.tvHistoryDouyinId.text = if (currentRec.douyinId.isNotBlank()) {
+                    "抖音号：${currentRec.douyinId}"
+                } else {
+                    "抖音号：未填写（点右侧“编辑”添加）"
+                }
+            }
+            bindMeta()
+
+            itemBinding.btnHistoryEdit.setOnClickListener {
+                showEditAuthorDialog(
+                    title = "编辑作者信息",
+                    initialName = currentRec.label,
+                    initialDouyinId = currentRec.douyinId
+                ) { newName, newDouyinId ->
+                    historyStore.updateAuthorMeta(currentRec.key, newName, newDouyinId)
+                    currentRec = currentRec.copy(
+                        label = newName.ifBlank { currentRec.label },
+                        douyinId = newDouyinId,
+                        isCustomLabel = true
+                    )
+                    bindMeta()
+                    if (currentRec.key == currentAuthorKey()) {
+                        currentAuthorName = currentRec.label
+                        currentDouyinId = currentRec.douyinId
+                        currentAuthorManuallyEdited = true
+                        updateAuthorInfoDisplay()
+                    }
+                    toast("已保存作者名称与抖音号")
+                }
+            }
 
             val latestTime = if (record.latest.updatedAt > 0) sdf.format(Date(record.latest.updatedAt)) else ""
             val latestLine = "本次：视频 ${record.latest.videoLinks.size} · 图文 ${record.latest.imageLinks.size}（$latestTime）"
@@ -648,6 +747,21 @@ class MainActivity : AppCompatActivity() {
                     currentAuthorSecUid = secUid
                     collectedItems.clear()
                     currentSessionId = newSessionId()
+
+                    val existing = historyStore.getRecord(secUid)
+                    if (existing != null) {
+                        if (existing.isCustomLabel || (currentAuthorName.isBlank() && existing.label != "未命名作者")) {
+                            currentAuthorName = existing.label
+                            currentAuthorManuallyEdited = existing.isCustomLabel
+                        }
+                        if (existing.douyinId.isNotBlank()) {
+                            currentDouyinId = existing.douyinId
+                        }
+                    } else {
+                        currentAuthorManuallyEdited = false
+                    }
+
+                    updateAuthorInfoDisplay()
                     updateCounts()
                     val prev = getPreviousSnapshot()
                     if (prev != null) {
@@ -655,6 +769,33 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         updateStatus("已切换到当前作者主页，旧结果已保存并重置")
                     }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun onAuthorProfile(secUid: String, nickname: String, douyinId: String) {
+            runOnUiThread {
+                val cleanName = nickname.trim()
+                val cleanId = douyinId.trim()
+                var changed = false
+
+                if (!currentAuthorManuallyEdited && cleanName.isNotBlank() && cleanName != currentAuthorName) {
+                    currentAuthorName = cleanName
+                    changed = true
+                }
+                if (cleanId.isNotBlank() && currentDouyinId.isBlank()) {
+                    currentDouyinId = cleanId
+                    changed = true
+                }
+
+                val key = secUid.ifBlank { currentAuthorKey() }
+                if (key.isNotBlank() && (cleanName.isNotBlank() || cleanId.isNotBlank())) {
+                    historyStore.updateAutoDetectedMeta(key, cleanName, cleanId)
+                }
+
+                if (changed) {
+                    updateAuthorInfoDisplay()
                 }
             }
         }

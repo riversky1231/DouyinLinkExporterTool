@@ -14,6 +14,8 @@ data class ScrapeSnapshot(
 data class HistoryRecord(
     val key: String,
     val label: String,
+    val douyinId: String = "",
+    val isCustomLabel: Boolean = false,
     val authorUrl: String,
     val latest: ScrapeSnapshot,
     val previous: ScrapeSnapshot?
@@ -36,8 +38,7 @@ data class HistoryRecord(
  * - latest ("本次")
  * - previous ("上一次")
  *
- * When a new sessionId arrives for an author, the old `latest` automatically
- * overwrites `previous`, and the new session becomes `latest`.
+ * Also stores the author's real display name and Douyin ID (auto-detected or manually edited).
  */
 class HistoryStore(context: Context) {
 
@@ -52,14 +53,15 @@ class HistoryStore(context: Context) {
                 val obj = array.optJSONObject(i) ?: continue
                 val key = obj.optString("key")
                 if (key.isBlank()) continue
-                val label = obj.optString("label")
+                val label = obj.optString("label").ifBlank { "未命名作者" }
+                val douyinId = obj.optString("douyinId").trim()
+                val isCustomLabel = obj.optBoolean("isCustomLabel", false)
                 val authorUrl = obj.optString("authorUrl")
 
                 val latestObj = obj.optJSONObject("latest")
                 val latest = if (latestObj != null) {
                     parseSnapshot(latestObj)
                 } else {
-                    // Migrate legacy single-snapshot record
                     ScrapeSnapshot(
                         sessionId = "legacy_${obj.optLong("updatedAt", 0L)}",
                         updatedAt = obj.optLong("updatedAt", 0L),
@@ -75,6 +77,8 @@ class HistoryStore(context: Context) {
                     HistoryRecord(
                         key = key,
                         label = label,
+                        douyinId = douyinId,
+                        isCustomLabel = isCustomLabel,
                         authorUrl = authorUrl,
                         latest = latest,
                         previous = previous
@@ -93,8 +97,6 @@ class HistoryStore(context: Context) {
 
     /**
      * Returns the "上一次" snapshot to compare against for the given active sessionId.
-     * - If this sessionId has already rotated into `latest`, returns `record.previous`.
-     * - If this sessionId has not saved yet, returns `record.latest` (which will become `previous` upon save).
      */
     fun getPreviousForSession(authorKey: String, sessionId: String): ScrapeSnapshot? {
         val record = getRecord(authorKey) ?: return null
@@ -108,17 +110,14 @@ class HistoryStore(context: Context) {
     fun saveSessionItems(
         authorKey: String,
         authorUrl: String,
+        authorName: String,
+        douyinId: String,
         sessionId: String,
         items: Collection<WorkItem>
     ) {
         if (items.isEmpty()) return
 
         val key = authorKey.ifBlank { authorUrl.ifBlank { "default" } }
-        val label = if (authorKey.isNotBlank()) {
-            "作者 ${authorKey.takeLast(8)}"
-        } else {
-            authorUrl.take(36).ifBlank { "未命名作者" }
-        }
 
         val currentVideos = items
             .filter { it.type == WorkType.VIDEO }
@@ -146,9 +145,18 @@ class HistoryStore(context: Context) {
             else -> existing.latest
         }
 
+        val resolvedLabel = resolveLabel(existing, authorName)
+        val resolvedDouyinId = when {
+            existing != null && existing.douyinId.isNotBlank() -> existing.douyinId
+            douyinId.isNotBlank() -> douyinId.trim()
+            else -> ""
+        }
+
         val updated = HistoryRecord(
             key = key,
-            label = label,
+            label = resolvedLabel,
+            douyinId = resolvedDouyinId,
+            isCustomLabel = existing?.isCustomLabel ?: false,
             authorUrl = authorUrl.ifBlank { existing?.authorUrl.orEmpty() },
             latest = newSnapshot,
             previous = previousSnapshot
@@ -161,6 +169,71 @@ class HistoryStore(context: Context) {
         }
 
         persist(records)
+    }
+
+    /**
+     * Updates an existing author's auto-detected name/Douyin ID without overwriting user-edited values.
+     */
+    fun updateAutoDetectedMeta(authorKey: String, detectedName: String, detectedDouyinId: String) {
+        if (authorKey.isBlank()) return
+        val records = getRecords().toMutableList()
+        val idx = records.indexOfFirst { it.key == authorKey }
+        if (idx < 0) return
+
+        val existing = records[idx]
+        val newLabel = resolveLabel(existing, detectedName)
+        val newDouyinId = if (existing.douyinId.isBlank() && detectedDouyinId.isNotBlank()) {
+            detectedDouyinId.trim()
+        } else {
+            existing.douyinId
+        }
+
+        if (newLabel != existing.label || newDouyinId != existing.douyinId) {
+            records[idx] = existing.copy(label = newLabel, douyinId = newDouyinId)
+            persist(records)
+        }
+    }
+
+    /**
+     * Manually edits an author's display name and Douyin ID (user-specified values take precedence).
+     */
+    fun updateAuthorMeta(authorKey: String, newName: String, newDouyinId: String): Boolean {
+        if (authorKey.isBlank()) return false
+        val records = getRecords().toMutableList()
+        val idx = records.indexOfFirst { it.key == authorKey }
+        if (idx < 0) return false
+
+        val existing = records[idx]
+        val cleanName = newName.trim().ifBlank { existing.label }
+        val cleanDouyinId = newDouyinId.trim()
+        records[idx] = existing.copy(
+            label = cleanName,
+            douyinId = cleanDouyinId,
+            isCustomLabel = true
+        )
+        persist(records)
+        return true
+    }
+
+    private fun resolveLabel(existing: HistoryRecord?, incomingName: String): String {
+        val cleanIncoming = incomingName.trim()
+        if (existing != null) {
+            if (existing.isCustomLabel && existing.label.isNotBlank()) {
+                return existing.label
+            }
+            if (cleanIncoming.isNotBlank()) {
+                return cleanIncoming
+            }
+            if (existing.label.isNotBlank() && !isPlaceholderLabel(existing.label)) {
+                return existing.label
+            }
+            return existing.label.ifBlank { "未命名作者" }
+        }
+        return cleanIncoming.ifBlank { "未命名作者" }
+    }
+
+    private fun isPlaceholderLabel(label: String): Boolean {
+        return label == "未命名作者" || Regex("""^作者\s+[A-Za-z0-9_-]{6,12}$""").matches(label)
     }
 
     fun deleteRecord(key: String) {
@@ -178,6 +251,8 @@ class HistoryStore(context: Context) {
             val obj = JSONObject().apply {
                 put("key", r.key)
                 put("label", r.label)
+                put("douyinId", r.douyinId)
+                put("isCustomLabel", r.isCustomLabel)
                 put("authorUrl", r.authorUrl)
                 put("latest", snapshotToJson(r.latest))
                 if (r.previous != null) {

@@ -23,19 +23,40 @@
             android:textStyle="bold" />
 
         <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnHistoryEdit"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="wrap_content"
+            android:layout_height="32dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:minWidth="44dp"
+            android:paddingStart="6dp"
+            android:paddingEnd="6dp"
+            android:text="编辑"
+            android:textSize="12sp" />
+
+        <com.google.android.material.button.MaterialButton
             android:id="@+id/btnHistoryDelete"
             style="@style/Widget.Material3.Button.TextButton"
             android:layout_width="wrap_content"
             android:layout_height="32dp"
             android:insetTop="0dp"
             android:insetBottom="0dp"
-            android:minWidth="48dp"
-            android:paddingStart="8dp"
-            android:paddingEnd="8dp"
+            android:minWidth="44dp"
+            android:paddingStart="6dp"
+            android:paddingEnd="6dp"
             android:text="删除"
             android:textColor="@color/brand_primary_dark"
             android:textSize="12sp" />
     </LinearLayout>
+
+    <TextView
+        android:id="@+id/tvHistoryDouyinId"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="2dp"
+        android:textColor="@color/text_secondary"
+        android:textSize="12sp" />
 
     <TextView
         android:id="@+id/tvHistoryMeta"

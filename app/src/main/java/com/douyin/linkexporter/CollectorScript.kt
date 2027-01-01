@@ -26,6 +26,8 @@ object CollectorScript {
             window.__dyExporterLastCount = 0;
             window.__dyExporterTargetSecUid = '';
             window.__dyExporterApiCaptured = false;
+            window.__dyExporterAuthorName = '';
+            window.__dyExporterDouyinId = '';
 
             function getCurrentSecUid() {
                 try {
@@ -45,13 +47,73 @@ object CollectorScript {
                     window.__dyExporterIdleRounds = 0;
                     window.__dyExporterLastCount = 0;
                     window.__dyExporterApiCaptured = false;
+                    window.__dyExporterAuthorName = '';
+                    window.__dyExporterDouyinId = '';
                     if (window.DouyinBridge && window.DouyinBridge.onAuthorChanged) {
                         try {
                             window.DouyinBridge.onAuthorChanged(cur);
                         } catch (e) {}
                     }
                 }
+                scanAuthorProfileFromDom(cur);
                 return cur;
+            }
+
+            function reportAuthorProfile(secUid, nickname, douyinId) {
+                var cleanName = (nickname || '').trim();
+                var cleanId = (douyinId || '').trim();
+                var updated = false;
+                if (cleanName && cleanName !== window.__dyExporterAuthorName) {
+                    window.__dyExporterAuthorName = cleanName;
+                    updated = true;
+                }
+                if (cleanId && cleanId !== window.__dyExporterDouyinId) {
+                    window.__dyExporterDouyinId = cleanId;
+                    updated = true;
+                }
+                if (updated && window.DouyinBridge && window.DouyinBridge.onAuthorProfile) {
+                    try {
+                        window.DouyinBridge.onAuthorProfile(
+                            secUid || window.__dyExporterTargetSecUid || '',
+                            window.__dyExporterAuthorName || '',
+                            window.__dyExporterDouyinId || ''
+                        );
+                    } catch (e) {}
+                }
+            }
+
+            function scanAuthorProfileFromDom(secUid) {
+                try {
+                    var name = '';
+                    var h1 = document.querySelector('[data-e2e="user-info"] h1') || document.querySelector('h1');
+                    if (h1 && h1.innerText) {
+                        name = h1.innerText.trim().split('\n')[0].trim();
+                    }
+                    if (!name && document.title) {
+                        var t = document.title
+                            .replace(/的抖音主页\s*[-–—]\s*抖音.*$/, '')
+                            .replace(/的抖音\s*[-–—]\s*抖音.*$/, '')
+                            .replace(/\s*[-–—]\s*抖音.*$/, '')
+                            .trim();
+                        if (t && t !== '抖音' && t !== '抖音-记录美好生活') {
+                            name = t;
+                        }
+                    }
+
+                    var douyinId = '';
+                    var infoEl = document.querySelector('[data-e2e="user-info"]') || document.body;
+                    if (infoEl && infoEl.innerText) {
+                        var snippet = infoEl.innerText.slice(0, 1500);
+                        var idMatch = snippet.match(/抖音号\s*[：:]\s*([A-Za-z0-9_.-]+)/);
+                        if (idMatch && idMatch[1]) {
+                            douyinId = idMatch[1].trim();
+                        }
+                    }
+
+                    if (name || douyinId) {
+                        reportAuthorProfile(secUid, name, douyinId);
+                    }
+                } catch (e) {}
             }
 
             function reportItems(items) {
@@ -143,6 +205,13 @@ object CollectorScript {
                     // Double-check author sec_uid when present to eliminate any recommended noise
                     if (target && item.author && item.author.sec_uid && item.author.sec_uid !== target) {
                         continue;
+                    }
+                    if (item.author) {
+                        var apiName = (item.author.nickname || '').trim();
+                        var apiDouyinId = (item.author.unique_id || item.author.short_id || '').trim();
+                        if (apiName || apiDouyinId) {
+                            reportAuthorProfile(target || (item.author.sec_uid || ''), apiName, apiDouyinId);
+                        }
                     }
                     var id = String(item.aweme_id || item.awemeId || '').trim();
                     if (!/^\d{5,}$/.test(id)) continue;
@@ -354,6 +423,10 @@ object CollectorScript {
                 window.__dyExporterApiCaptured = false;
             };
 
+            window.__dyExporterScanProfile = function() {
+                ensureTargetAuthor();
+            };
+
             ensureTargetAuthor();
         })();
     """.trimIndent()
@@ -361,5 +434,6 @@ object CollectorScript {
     const val START_SCROLL_JS = "if (window.__dyExporterStartScroll) { window.__dyExporterStartScroll(); }"
     const val STOP_SCROLL_JS = "if (window.__dyExporterStopScroll) { window.__dyExporterStopScroll(); }"
     const val SCAN_DOM_JS = "if (window.__dyExporterScanDom) { window.__dyExporterScanDom(); }"
+    const val SCAN_PROFILE_JS = "if (window.__dyExporterScanProfile) { window.__dyExporterScanProfile(); }"
     const val RESET_JS = "if (window.__dyExporterReset) { window.__dyExporterReset(); }"
 }
